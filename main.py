@@ -1,7 +1,7 @@
 import json
 import time
 from playwright.sync_api import sync_playwright
-from database import init_database, save_record
+from database import init_database, save_records_batch, save_record
 
 # Global variables to store captured data
 captured_id = None
@@ -195,13 +195,20 @@ with sync_playwright() as p:
     # Initialize database
     db_conn = init_database()
     
+    # Configuration
+    START_SAVING_AT_PAGE = 836  # Only start saving from this page onwards
+    BATCH_SIZE = 25  # Number of records per batch (1 page worth)
+    
     # Loop through all pages
     page_number = 1
     total_saved = 0
+    total_updated = 0
     total_processed = 0
     
     print("\n" + "=" * 80)
     print("STARTING SCRAPE - ALL PAGES")
+    print(f"⚠️  Will SKIP saving pages 1-{START_SAVING_AT_PAGE - 1}")
+    print(f"✓  Will START saving from page {START_SAVING_AT_PAGE} onwards")
     print("=" * 80)
     
     while True:
@@ -223,52 +230,51 @@ with sync_playwright() as p:
             print(f"No records found on page {page_number}. Reached end of data.")
             break
         
-        # Process records for this page
-        saved_count = 0
-        for i, record in enumerate(records, 1):
-            print(f"\n--- Page {page_number}, Record {i} of {len(records)} ---")
+        # Check if we should save this page
+        should_save = page_number >= START_SAVING_AT_PAGE
+        
+        if should_save:
+            print(f"📦 Processing {len(records)} records (BATCH MODE - 1 disk write per page)")
             
-            # Save to database
+            # Save entire page as a batch (single transaction, single commit)
             try:
-                result = save_record(db_conn, record, page_number)
-                # Display key info
-                trading_name = None
-                reg_number = None
-                for attr in record.get("Attributes", []):
-                    if "tradingname" in attr.get("Name", "").lower():
-                        trading_name = attr.get("FormattedValue") or attr.get("Value")
-                    if "registrationnumber" in attr.get("Name", "").lower():
-                        reg_number = attr.get("Value") or attr.get("FormattedValue")
+                result = save_records_batch(db_conn, records, page_number, batch_size=BATCH_SIZE)
                 
-                trading_name = trading_name or "N/A"
-                reg_number = reg_number or "N/A"
+                saved_count = result["saved"]
+                updated_count = result["updated"]
+                error_count = result["errors"]
                 
-                entity_id = result.get("entity_id", "N/A")
-                if result.get("is_duplicate"):
-                    print(f"  ↻ Updated existing: {trading_name} (Reg: {reg_number})")
-                else:
-                    print(f"  ✓ Saved new: {trading_name} (Reg: {reg_number})")
-                    saved_count += 1
-                    total_saved += 1
+                total_saved += saved_count
+                total_updated += updated_count
+                total_processed += len(records)
                 
-                total_processed += 1
+                print(f"✓ Batch saved: {saved_count} new, {updated_count} updated, {error_count} errors")
+                
+                # Show sample of records
+                if len(records) > 0:
+                    sample_record = records[0]
+                    trading_name = None
+                    reg_number = None
+                    for attr in sample_record.get("Attributes", []):
+                        if "tradingname" in attr.get("Name", "").lower():
+                            trading_name = attr.get("FormattedValue") or attr.get("Value")
+                        if "registrationnumber" in attr.get("Name", "").lower():
+                            reg_number = attr.get("Value") or attr.get("FormattedValue")
+                    print(f"  Sample: {trading_name or 'N/A'} (Reg: {reg_number or 'N/A'})")
+                
             except Exception as e:
-                print(f"  ✗ Error saving to database: {e}")
-            
-            print("-" * 80)
-            time.sleep(1)  # 1 second delay between records
+                print(f"✗ Error saving batch: {e}")
+        else:
+            print(f"⏭️  Skipping save (page {page_number} < {START_SAVING_AT_PAGE})")
+            print(f"   Fetched {len(records)} records (not saving to database)")
         
-        print(f"\n✓ Page {page_number} complete: {len(records)} records ({saved_count} new, {len(records) - saved_count} updated/duplicates)")
-        
-        # Check if we should continue (if we got fewer records than expected, might be last page)
-        # Typically pages have 25 records, so if we get less, we might be done
-        # But we'll continue until we get 0 records to be safe
+        # Check if we should continue
         if len(records) < 25:
             print(f"Received {len(records)} records (less than typical page size). Checking next page...")
         
         # Move to next page
         page_number += 1
-        time.sleep(2)  # Small delay between pages
+        time.sleep(1)  # Small delay between pages (reduced since we're batching)
     
     print(f"\n{'=' * 80}")
     print(f"SCRAPING COMPLETE")
@@ -276,7 +282,9 @@ with sync_playwright() as p:
     print(f"Total pages processed: {page_number - 1}")
     print(f"Total records processed: {total_processed}")
     print(f"Total new records saved: {total_saved}")
-    print(f"Total duplicates/updates: {total_processed - total_saved}")
+    print(f"Total records updated: {total_updated}")
+    print(f"\n💾 Disk writes optimized: ~{total_processed // BATCH_SIZE} writes instead of {total_processed} writes")
+    print(f"   ({(1 - (total_processed // BATCH_SIZE) / total_processed) * 100:.1f}% reduction in disk writes)")
     
     db_conn.close()
     input("\nPress Enter to close...")
